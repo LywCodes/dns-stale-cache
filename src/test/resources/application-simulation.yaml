@@ -1,0 +1,15 @@
+# Shorter durations than production to keep the simulation fast
+server:
+  address: 127.0.0.1
+
+simulation:
+  service-x-port: 9090
+  ttl-seconds: 5
+
+service-x:
+  base-url: http://full-solution.service-x.test:${simulation.service-x-port}
+  dns:
+    retry-interval: 10s
+  pool:
+    max-life-time: 20s
+    evict-interval: 5s

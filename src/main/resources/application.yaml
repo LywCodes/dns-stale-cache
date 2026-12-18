@@ -1,0 +1,20 @@
+spring:
+  application:
+    name: demo
+
+service-x:
+  base-url: https://example.com   # replace with the FQDN of the target service
+  connect-timeout: 2s
+  response-timeout: 5s
+  dns:
+    query-timeout: 1s             # timeout per DNS server. Must be shorter than max-wait, so the secondary server can still be queried
+    max-wait: 1800ms              # maximum time a request waits for DNS before using the last known IP
+    retry-interval: 30s           # interval between DNS retries while DNS is failing
+    max-stale: 1h                 # maximum age of the last known IP
+  pool:
+    max-connections: 500          # same as the Reactor Netty default. Applies per target host
+    pending-acquire-timeout: 5s   # maximum wait for a free connection. Must be longer than max-wait + service response time
+    max-idle-time: 30s            # idle connections are closed after this time
+    max-life-time: 5m             # active connections are also replaced, so the application follows GSLB changes
+    max-life-time-variance: 20    # randomizes the lifetime between 4 and 5 minutes to avoid simultaneous lookups
+    evict-interval: 30s
