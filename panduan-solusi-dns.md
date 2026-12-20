@@ -277,14 +277,36 @@ Cari di project apakah masih ada `WebClient.create()` atau `WebClient.builder()`
 | `pendingAcquireTimeout` | 5 detik | Batas antre kalau semua koneksi terpakai |
 | `maxIdleTime` | 30 detik | Koneksi menganggur ditutup. Harus lebih pendek dari idle timeout load balancer |
 | `maxLifeTime` | 5 menit | Koneksi aktif pun diganti, supaya ikut kalau GSLB memindahkan IP |
+| `maxLifeTimeVariance` | 20 | Umur koneksi diacak antara 4 dan 5 menit, supaya koneksi tidak habis bersamaan dan DNS tidak ditanya serentak |
+| `evictInBackground` | 30 detik | Pool memeriksa dan menutup koneksi yang menganggur atau kedaluwarsa setiap 30 detik |
+| `CONNECT_TIMEOUT_MILLIS` | 2 detik | Batas waktu membuka koneksi. Kalau server di IP lama mati dan tidak menjawab, request gagal setelah 2 detik |
+| `responseTimeout` | 5 detik | Batas tunggu response dari service tujuan |
 
 ### Kapan aplikasi tanya DNS lagi?
 
 Pemicunya selalu **request yang butuh koneksi baru**, bukan scheduler.
 
 - **DNS normal:** kalau TTL sudah habis, request itu tanya DNS dan menunggu jawabannya.
-- **DNS sedang gagal:** setelah 30 detik, satu request memicu pengecekan di background, sementara semua request tetap memakai IP lama.
+- **DNS sedang gagal:** semua request langsung memakai IP lama. Paling cepat 30 detik setelah pengecekan sebelumnya, request berikutnya yang butuh koneksi baru memicu satu pengecekan di background. Tanpa request, tidak ada pengecekan.
 - **Koneksi dipakai ulang terus:** paling lama sekitar 5 menit, karena `maxLifeTime` memaksa koneksi diganti.
+
+### Log yang muncul
+
+Log hanya ditulis saat status sebuah host berubah, jadi tidak membanjiri walaupun DNS mati lama. Satu gangguan biasanya hanya menghasilkan satu WARN dan satu INFO.
+
+```text
+WARN  DNS lookup for service-x.domain failed (DNS query timed out). Using last known IPs [10.1.1.1] and retrying every 30 s
+INFO  DNS lookup for service-x.domain recovered. Using IPs [10.1.1.2] (previously [10.1.1.1])
+WARN  DNS reports that service-x.domain has no IP address. Last known IPs [10.1.1.1] removed
+WARN  Last known IPs [10.1.1.1] of service-x.domain are older than 3600 s and are no longer used. Requests fail until DNS answers
+```
+
+- **Baris 1:** DNS bermasalah, aplikasi mulai memakai IP lama. Ini tanda untuk mengecek DNS forwarder.
+- **Baris 2:** DNS pulih. Jarak waktu dari baris 1 menunjukkan lama gangguannya.
+- **Baris 3:** DNS menjawab bahwa nama itu tidak ada, jadi IP lama tidak dipakai lagi.
+- **Baris 4:** gangguan sudah lebih dari 1 jam, jadi request mulai gagal. Ini perlu ditangani segera.
+
+Nama logger-nya `StaleIfErrorDnsResolverGroup`, jadi bisa dipasang alert berdasarkan nama itu.
 
 ### Kenapa Netty tidak diarahkan ke resolver JVM saja?
 
@@ -315,7 +337,11 @@ sudo iptables -I OUTPUT -m owner --uid-owner app-user -p tcp --dport 53 -j DROP
 sudo journalctl -u nama-app --since "10 min ago" | grep UnknownHostException
 ```
 
-Hasil yang diharapkan: request tetap sukses dan tidak ada `UnknownHostException` baru.
+Hasil yang diharapkan: request tetap sukses dan tidak ada `UnknownHostException` baru. Di aplikasi WebFlux juga muncul satu WARN `DNS lookup for ... failed`, yang menunjukkan IP lama sedang dipakai:
+
+```bash
+sudo journalctl -u nama-app --since "10 min ago" | grep StaleIfErrorDnsResolverGroup
+```
 
 **5. Buka lagi blokirnya:**
 
@@ -353,10 +379,13 @@ Kalau perlu dibatalkan:
 
 - **Aplikasi yang baru restart saat DNS mati tetap gagal**, karena belum punya cadangan IP. Jangan restart aplikasi saat DNS sedang bermasalah.
 - **Kalau server di IP lama ikut mati**, request tetap gagal sampai DNS pulih.
+- **Kalau DNS mati lebih dari 1 jam**, IP lama tidak dipakai lagi dan request mulai gagal dengan `UnknownHostException`. Di WebFlux, saat itu muncul WARN `are no longer used`.
 - **MVC:** saat semua DNS mati, satu request setiap 30 detik bisa menunggu sampai sekitar 12 detik (3 DNS x 2 detik x 2 percobaan). Request lain tidak ikut menunggu.
 - **MVC:** JVM tidak bisa membedakan "DNS mati" dan "nama sudah dihapus", jadi IP lama dipakai di kedua kondisi.
 - **WebFlux:** hanya melindungi `WebClient`. Koneksi lain seperti Redis atau database punya resolver sendiri.
-- **WebFlux:** kalau host sempat ditandai gagal, setelah DNS pulih koneksi baru masih memakai IP lama sampai pengecekan DNS berikutnya berhasil, paling lama sekitar 30 detik. Ini hanya bermasalah kalau server lama sudah mati.
+- **WebFlux:** request yang datang sebelum host ditandai gagal ikut menunggu sampai 1,8 detik. Setelah host ditandai gagal, request berikutnya langsung memakai IP lama.
+- **WebFlux:** kalau DNS menjawab bahwa nama itu tidak ada (NXDOMAIN atau jawaban kosong), IP lama dihapus dan request gagal. Sebagian GSLB menjawab seperti ini saat semua server di belakangnya mati, jadi perilaku GSLB perlu ditanyakan ke tim infra.
+- **WebFlux:** kalau host sempat ditandai gagal, setelah DNS pulih koneksi baru masih memakai IP lama sampai pengecekan DNS berikutnya. Pengecekan itu dipicu request, paling cepat 30 detik setelah pengecekan sebelumnya. Jadi kalau traffic-nya rutin, IP baru dipakai paling lama sekitar 30 detik setelah DNS pulih. Tetapi setelah periode tanpa request, request pertama masih menuju IP lama. Ini hanya bermasalah kalau server lama sudah mati.
 
 ---
 
@@ -364,7 +393,8 @@ Kalau perlu dibatalkan:
 
 **Sudah diuji** di laptop Windows, dengan JDK 21 dan Spring Boot 4.2:
 - **MVC:** saat DNS gagal dan cache habis, 20 thread yang mencari IP bersamaan semuanya berhasil. Hanya 1 yang menunggu, dan hanya ada 1 lookup ke DNS.
-- **WebFlux:** 15 test otomatis lulus, termasuk DNS mati, DNS mati lama tanpa traffic, DNS pulih, primary mati dengan secondary sehat, dan GSLB pindah IP. Batasan terakhir di Bagian 7 juga punya test sendiri.
+- **WebFlux:** 15 test otomatis lulus, termasuk DNS mati, DNS mati lama tanpa traffic, DNS pulih, primary mati dengan secondary sehat, dan GSLB pindah IP. Batasan WebFlux di Bagian 7 juga dibuktikan dengan test, dengan angka yang diperkecil supaya test cepat. Contohnya request yang menunggu max-wait, IP lama yang tidak dipakai lagi setelah max-stale, dan request pertama setelah periode sepi yang masih menuju server lama.
+- **Log WebFlux:** keempat jenis log sudah terlihat di output test, dan di simulasi satu gangguan hanya menghasilkan satu WARN dan satu INFO. Isi log tidak dicek otomatis oleh test.
 
 **Belum diuji:** perintah Linux di panduan ini (`nmcli`, `java.security`, `iptables`) dan perilaku `rotate` di VM asli. Karena itu Bagian 5 wajib dijalankan sebelum production.
 
@@ -385,9 +415,12 @@ Kalau perlu dibatalkan:
 - [ ] Semua `WebClient` memakai bean yang sama
 - [ ] Hostname ditulis lengkap
 - [ ] `maxIdleTime` lebih pendek dari idle timeout load balancer
+- [ ] Reactor Netty minimal 1.3.4, atau baris `maxLifeTimeVariance` dihapus
+- [ ] Alert dipasang untuk WARN dari logger `StaleIfErrorDnsResolverGroup`
 
 **Sebelum production**
 - [ ] Tes blokir DNS di staging lulus
+- [ ] Jawaban GSLB saat semua server di belakangnya mati sudah ditanyakan ke tim infra
 
 ---
 
@@ -405,6 +438,7 @@ import io.netty.resolver.SimpleNameResolver;
 import io.netty.resolver.dns.DnsAddressResolverGroup;
 import io.netty.resolver.dns.DnsErrorCauseException;
 import io.netty.resolver.dns.DnsNameResolverBuilder;
+import io.netty.resolver.dns.DnsNameResolverTimeoutException;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.FutureListener;
 import io.netty.util.concurrent.Promise;
@@ -416,9 +450,13 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** DNS resolver that falls back to the last known IPs when DNS fails or responds too slowly. */
 public class StaleIfErrorDnsResolverGroup extends DnsAddressResolverGroup {
+
+    private static final Logger log = LoggerFactory.getLogger(StaleIfErrorDnsResolverGroup.class);
 
     /** Last known IPs of a host. failing: the last lookup failed. retryAt: earliest time of the next DNS retry. */
     private record Backup(List<InetAddress> ips, long savedAt, boolean failing, long retryAt) {
@@ -444,12 +482,28 @@ public class StaleIfErrorDnsResolverGroup extends DnsAddressResolverGroup {
 
     private Backup usableBackup(String host) {
         Backup b = backups.get(host);
-        return b != null && System.nanoTime() - b.savedAt() < maxStaleNanos ? b : null;
+        if (b == null || System.nanoTime() - b.savedAt() < maxStaleNanos) {
+            return b;
+        }
+        // Expired: only one request removes it, so the warning is logged once
+        if (backups.remove(host, b) && b.failing()) {
+            log.warn("Last known IPs {} of {} are older than {} s and are no longer used. Requests fail until DNS answers",
+                    addresses(b.ips()), host, TimeUnit.NANOSECONDS.toSeconds(maxStaleNanos));
+        }
+        return null;
     }
 
-    private void markFailing(String host) {
+    private void markFailing(String host, String reason) {
         long retryAt = System.nanoTime() + retryNanos;
-        backups.computeIfPresent(host, (h, b) -> new Backup(b.ips(), b.savedAt(), true, retryAt));
+        Backup[] previous = new Backup[1];
+        backups.computeIfPresent(host, (h, b) -> {
+            previous[0] = b;
+            return new Backup(b.ips(), b.savedAt(), true, retryAt);
+        });
+        if (previous[0] != null && !previous[0].failing()) {
+            log.warn("DNS lookup for {} failed ({}). Using last known IPs {} and retrying every {} s",
+                    host, reason, addresses(previous[0].ips()), TimeUnit.NANOSECONDS.toSeconds(retryNanos));
+        }
     }
 
     /** Returns true for only one request per retry interval. */
@@ -467,6 +521,18 @@ public class StaleIfErrorDnsResolverGroup extends DnsAddressResolverGroup {
         Throwable cause = error.getCause();
         return cause == null
                 || (cause instanceof DnsErrorCauseException e && DnsResponseCode.NXDOMAIN.equals(e.getCode()));
+    }
+
+    private static String reason(Throwable error) {
+        Throwable root = error;
+        while (root.getCause() != null) {
+            root = root.getCause();
+        }
+        return root instanceof DnsNameResolverTimeoutException ? "DNS query timed out" : root.getMessage();
+    }
+
+    private static List<String> addresses(List<InetAddress> ips) {
+        return ips.stream().map(InetAddress::getHostAddress).toList();
     }
 
     private final class StaleIfErrorResolver extends SimpleNameResolver<InetAddress> {
@@ -498,7 +564,7 @@ public class StaleIfErrorDnsResolverGroup extends DnsAddressResolverGroup {
             // 3. No answer within maxWait: return the last known IPs while the lookup continues in the background
             Future<?> timer = backup == null || lookup.isDone() ? null : executor().schedule(() -> {
                 if (promise.trySuccess(backup.ips())) {
-                    markFailing(host);
+                    markFailing(host, "no answer within " + maxWaitMillis + " ms");
                 }
             }, maxWaitMillis, TimeUnit.MILLISECONDS);
 
@@ -520,11 +586,20 @@ public class StaleIfErrorDnsResolverGroup extends DnsAddressResolverGroup {
         private Future<List<InetAddress>> lookup(String host) {
             return dns.resolveAll(host).addListener((FutureListener<List<InetAddress>>) result -> {
                 if (result.isSuccess()) {
-                    backups.put(host, new Backup(List.copyOf(result.getNow()), System.nanoTime(), false, 0));
+                    List<InetAddress> ips = List.copyOf(result.getNow());
+                    Backup previous = backups.put(host, new Backup(ips, System.nanoTime(), false, 0));
+                    if (previous != null && previous.failing()) {
+                        log.info("DNS lookup for {} recovered. Using IPs {} (previously {})",
+                                host, addresses(ips), addresses(previous.ips()));
+                    }
                 } else if (dnsSaysNoIp(result.cause())) {
-                    backups.remove(host);
+                    Backup removed = backups.remove(host);
+                    if (removed != null) {
+                        log.warn("DNS reports that {} has no IP address. Last known IPs {} removed",
+                                host, addresses(removed.ips()));
+                    }
                 } else {
-                    markFailing(host);
+                    markFailing(host, reason(result.cause()));
                 }
             });
         }

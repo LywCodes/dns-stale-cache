@@ -9,6 +9,7 @@ import io.netty.resolver.SimpleNameResolver;
 import io.netty.resolver.dns.DnsAddressResolverGroup;
 import io.netty.resolver.dns.DnsErrorCauseException;
 import io.netty.resolver.dns.DnsNameResolverBuilder;
+import io.netty.resolver.dns.DnsNameResolverTimeoutException;
 import io.netty.util.concurrent.Future;
 import io.netty.util.concurrent.FutureListener;
 import io.netty.util.concurrent.Promise;
@@ -20,9 +21,13 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** DNS resolver that falls back to the last known IPs when DNS fails or responds too slowly. */
 public class StaleIfErrorDnsResolverGroup extends DnsAddressResolverGroup {
+
+	private static final Logger log = LoggerFactory.getLogger(StaleIfErrorDnsResolverGroup.class);
 
 	/** Last known IPs of a host. failing: the last lookup failed. retryAt: earliest time of the next DNS retry. */
 	private record Backup(List<InetAddress> ips, long savedAt, boolean failing, long retryAt) {
@@ -48,12 +53,28 @@ public class StaleIfErrorDnsResolverGroup extends DnsAddressResolverGroup {
 
 	private Backup usableBackup(String host) {
 		Backup b = backups.get(host);
-		return b != null && System.nanoTime() - b.savedAt() < maxStaleNanos ? b : null;
+		if (b == null || System.nanoTime() - b.savedAt() < maxStaleNanos) {
+			return b;
+		}
+		// Expired: only one request removes it, so the warning is logged once
+		if (backups.remove(host, b) && b.failing()) {
+			log.warn("Last known IPs {} of {} are older than {} s and are no longer used. Requests fail until DNS answers",
+					addresses(b.ips()), host, TimeUnit.NANOSECONDS.toSeconds(maxStaleNanos));
+		}
+		return null;
 	}
 
-	private void markFailing(String host) {
+	private void markFailing(String host, String reason) {
 		long retryAt = System.nanoTime() + retryNanos;
-		backups.computeIfPresent(host, (h, b) -> new Backup(b.ips(), b.savedAt(), true, retryAt));
+		Backup[] previous = new Backup[1];
+		backups.computeIfPresent(host, (h, b) -> {
+			previous[0] = b;
+			return new Backup(b.ips(), b.savedAt(), true, retryAt);
+		});
+		if (previous[0] != null && !previous[0].failing()) {
+			log.warn("DNS lookup for {} failed ({}). Using last known IPs {} and retrying every {} s",
+					host, reason, addresses(previous[0].ips()), TimeUnit.NANOSECONDS.toSeconds(retryNanos));
+		}
 	}
 
 	/** Returns true for only one request per retry interval. */
@@ -71,6 +92,18 @@ public class StaleIfErrorDnsResolverGroup extends DnsAddressResolverGroup {
 		Throwable cause = error.getCause();
 		return cause == null
 				|| (cause instanceof DnsErrorCauseException e && DnsResponseCode.NXDOMAIN.equals(e.getCode()));
+	}
+
+	private static String reason(Throwable error) {
+		Throwable root = error;
+		while (root.getCause() != null) {
+			root = root.getCause();
+		}
+		return root instanceof DnsNameResolverTimeoutException ? "DNS query timed out" : root.getMessage();
+	}
+
+	private static List<String> addresses(List<InetAddress> ips) {
+		return ips.stream().map(InetAddress::getHostAddress).toList();
 	}
 
 	private final class StaleIfErrorResolver extends SimpleNameResolver<InetAddress> {
@@ -102,7 +135,7 @@ public class StaleIfErrorDnsResolverGroup extends DnsAddressResolverGroup {
 			// 3. No answer within maxWait: return the last known IPs while the lookup continues in the background
 			Future<?> timer = backup == null || lookup.isDone() ? null : executor().schedule(() -> {
 				if (promise.trySuccess(backup.ips())) {
-					markFailing(host);
+					markFailing(host, "no answer within " + maxWaitMillis + " ms");
 				}
 			}, maxWaitMillis, TimeUnit.MILLISECONDS);
 
@@ -124,11 +157,20 @@ public class StaleIfErrorDnsResolverGroup extends DnsAddressResolverGroup {
 		private Future<List<InetAddress>> lookup(String host) {
 			return dns.resolveAll(host).addListener((FutureListener<List<InetAddress>>) result -> {
 				if (result.isSuccess()) {
-					backups.put(host, new Backup(List.copyOf(result.getNow()), System.nanoTime(), false, 0));
+					List<InetAddress> ips = List.copyOf(result.getNow());
+					Backup previous = backups.put(host, new Backup(ips, System.nanoTime(), false, 0));
+					if (previous != null && previous.failing()) {
+						log.info("DNS lookup for {} recovered. Using IPs {} (previously {})",
+								host, addresses(ips), addresses(previous.ips()));
+					}
 				} else if (dnsSaysNoIp(result.cause())) {
-					backups.remove(host);
+					Backup removed = backups.remove(host);
+					if (removed != null) {
+						log.warn("DNS reports that {} has no IP address. Last known IPs {} removed",
+								host, addresses(removed.ips()));
+					}
 				} else {
-					markFailing(host);
+					markFailing(host, reason(result.cause()));
 				}
 			});
 		}
